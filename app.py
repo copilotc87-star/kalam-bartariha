@@ -17,9 +17,13 @@ from flask_socketio import SocketIO, join_room
 from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UPLOAD_DIR = '/data/uploads'
-SITE_DIR = '/data/sites'
-ADS_DIR = '/data/ads'
+DATA_DIR = os.path.join(BASE_DIR, 'data')
+UPLOAD_DIR = os.path.join(DATA_DIR, 'uploads')
+SITE_DIR = os.path.join(DATA_DIR, 'sites')
+ADS_DIR = os.path.join(DATA_DIR, 'ads')
+DB = os.path.join(DATA_DIR, 'chat.db')
+
+os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(SITE_DIR, exist_ok=True)
 os.makedirs(ADS_DIR, exist_ok=True)
@@ -32,7 +36,7 @@ app.config['MAX_CONTENT_LENGTH'] = 200 * 1024 * 1024
 # استفاده از eventlet به درخواست شما
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 
-DB = '/data/chat.db'
+
 ADMIN_USER = "admin"
 ADMIN_PASS = "1234"
 SITE_NAME = "کلام برتری‌ها"
