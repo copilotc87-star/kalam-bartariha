@@ -1358,7 +1358,6 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 <button class="theme-toggle" onclick="toggleTheme()">🌙</button>
 <script>__JS__</script>
 </body></html>"""
-
 # ═══════════ JS — اپ ═══════════
 APP_JS = r"""
 const socket = io();
@@ -2022,6 +2021,7 @@ function renderLeaderboard(list){
 }
 init();
 """
+
 # ═══════════ JS — ادمین ═══════════
 ADMIN_JS = r"""
 let studentsCache = [];
