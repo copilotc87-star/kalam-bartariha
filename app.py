@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-کلام برتری‌ها v7.0 — نسخه نهایی با eventlet
+کلام برتری‌ها v7.0 — نسخه کامل سازگار با Render + افزودن استاد
 """
 
 import eventlet
@@ -29,16 +29,14 @@ os.makedirs(SITE_DIR, exist_ok=True)
 os.makedirs(ADS_DIR, exist_ok=True)
 
 app = Flask(__name__)
-app.secret_key = "kalam-bartariha-secret-2024"
+app.secret_key = os.environ.get('SECRET_KEY', 'kalam-bartariha-secret-2024')
 app.config['UPLOAD_FOLDER'] = UPLOAD_DIR
 app.config['MAX_CONTENT_LENGTH'] = 200 * 1024 * 1024
 
-# استفاده از eventlet به درخواست شما
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 
-
-ADMIN_USER = "admin"
-ADMIN_PASS = "1234"
+ADMIN_USER = os.environ.get('ADMIN_USER', 'admin')
+ADMIN_PASS = os.environ.get('ADMIN_PASS', '1234')
 SITE_NAME = "کلام برتری‌ها"
 
 def init_db():
@@ -50,12 +48,14 @@ def init_db():
         phone TEXT UNIQUE NOT NULL, password TEXT NOT NULL,
         avatar_color TEXT DEFAULT '#6366f1', bio TEXT DEFAULT '',
         is_online INTEGER DEFAULT 0, last_seen TEXT,
+        role TEXT DEFAULT 'student',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE IF NOT EXISTS classes (
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
         meet_link TEXT DEFAULT '', description TEXT DEFAULT '',
         teacher TEXT DEFAULT '', schedule TEXT DEFAULT '',
+        teacher_id INTEGER DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE IF NOT EXISTS videos (
@@ -134,6 +134,15 @@ def init_db():
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """)
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'student'")
+    except:
+        pass
+    try:
+        conn.execute("ALTER TABLE classes ADD COLUMN teacher_id INTEGER DEFAULT 0")
+    except:
+        pass
+
     conn.execute("INSERT INTO groups (name, description, is_public, is_support) SELECT 'گفتگوی عمومی', 'چت گروهی همه کاربران', 1, 0 WHERE NOT EXISTS (SELECT 1 FROM groups WHERE name='گفتگوی عمومی')")
     conn.execute("INSERT INTO groups (name, description, is_public, is_support) SELECT 'پشتیبانی', 'پرسش و پاسخ با ادمین', 1, 1 WHERE NOT EXISTS (SELECT 1 FROM groups WHERE is_support=1)")
     conn.commit()
@@ -166,6 +175,10 @@ def current_user():
 def is_admin():
     return session.get('is_admin') is True
 
+@app.route('/healthz')
+def healthz():
+    return jsonify(ok=True, status='healthy'), 200
+
 # ═══════════ AUTH ═══════════
 @app.route('/api/register', methods=['POST'])
 def api_register():
@@ -176,18 +189,18 @@ def api_register():
     pw = (d.get('password') or '').strip()
     if not all([fn, ln, ph, pw]):
         return jsonify(ok=False, msg='همه فیلدها را پر کنید'), 400
-    
+
     conn = db()
     ex = conn.execute("SELECT * FROM users WHERE phone=?", (ph,)).fetchone()
-    
+
     if not ex:
         conn.close()
         return jsonify(ok=False, msg='شما مجاز به ورود نیستید. با ادمین تماس بگیرید.'), 401
-        
+
     if not check_password_hash(ex['password'], pw):
         conn.close()
         return jsonify(ok=False, msg='رمز اشتباه است'), 401
-        
+
     uid = ex['id']
     conn.execute("UPDATE users SET is_online=1, last_seen=? WHERE id=?", (now(), uid))
     conn.commit()
@@ -212,9 +225,9 @@ def api_me():
     if not u: return jsonify(ok=False), 401
     return jsonify(ok=True, user_id=u['id'], name=f"{u['first_name']} {u['last_name']}",
                    first_name=u['first_name'], last_name=u['last_name'],
-                   phone=u['phone'], avatar_color=u['avatar_color'])
+                   phone=u['phone'], avatar_color=u['avatar_color'],
+                   role=u.get('role', 'student'))
 
-# ═══════════ کلاس‌ها و ویدیوها ═══════════
 @app.route('/api/classes')
 def api_classes():
     conn = db()
@@ -229,14 +242,13 @@ def api_videos():
     conn.close()
     return jsonify([dict(r) for r in rows])
 
-# ═══════════ کاربران و چت خصوصی ═══════════
 @app.route('/api/users')
 def api_users():
     u = current_user()
     if not u: return jsonify(ok=False), 401
     conn = db()
     rows = conn.execute("""SELECT id,first_name,last_name,phone,is_online,
-                                  last_seen,avatar_color,bio FROM users WHERE id!=?""",
+                                  last_seen,avatar_color,bio,role FROM users WHERE id!=?""",
                         (u['id'],)).fetchall()
     result = []
     for r in rows:
@@ -312,7 +324,6 @@ def api_typing():
     socketio.emit('typing', {'from': u['id'], 'to': to}, room=f"user_{to}")
     return jsonify(ok=True)
 
-# ═══════════ گروه‌ها ═══════════
 @app.route('/api/groups')
 def api_groups():
     u = current_user()
@@ -436,7 +447,6 @@ def admin_del_group(gid):
     conn.commit(); conn.close()
     return jsonify(ok=True)
 
-# ═══════════ تبلیغات ═══════════
 @app.route('/api/ads')
 def api_ads():
     conn = db()
@@ -457,7 +467,7 @@ def admin_ads():
         description = request.form.get('description', '').strip()
         link = request.form.get('link', '').strip()
         f = request.files.get('image')
-        if not f: 
+        if not f:
             conn.close(); return jsonify(ok=False, msg='عکس الزامی است'), 400
         ext = f.filename.rsplit('.', 1)[-1].lower() if '.' in f.filename else 'jpg'
         if ext not in ('jpg','jpeg','png','gif','webp','svg'):
@@ -495,7 +505,6 @@ def admin_edit_ad(aid):
     conn.commit(); conn.close()
     return jsonify(ok=True)
 
-# ═══════════ آزمون ═══════════
 @app.route('/api/exams')
 def api_exams():
     u = current_user()
@@ -578,7 +587,6 @@ def api_leaderboard(eid):
     conn.close()
     return jsonify([dict(r) for r in rows])
 
-# ═══════════ فایل‌ها ═══════════
 @app.route('/api/files')
 def api_files():
     conn = db()
@@ -657,7 +665,6 @@ def api_admin_files():
     conn.close()
     return jsonify([dict(r) for r in rows])
 
-# ═══════════ ادمین ═══════════
 @app.route('/api/admin/login', methods=['POST'])
 def admin_login():
     d = request.json or {}
@@ -675,7 +682,6 @@ def admin_logout():
 def admin_check():
     return jsonify(ok=is_admin())
 
-# -- مدیریت دانش‌آموزان --
 @app.route('/api/admin/students', methods=['GET', 'POST'])
 def admin_students():
     if not is_admin(): return jsonify(ok=False), 403
@@ -686,20 +692,23 @@ def admin_students():
         ln = (d.get('last_name') or '').strip()
         ph = (d.get('phone') or '').strip()
         pw = (d.get('password') or '').strip()
+        role = (d.get('role') or 'student').strip()
+        if role not in ('student', 'teacher'):
+            role = 'student'
         if not all([fn, ln, ph, pw]):
             conn.close(); return jsonify(ok=False, msg='همه فیلدها الزامی است'), 400
-        
+
         ex = conn.execute("SELECT id FROM users WHERE phone=?", (ph,)).fetchone()
         if ex:
-            conn.execute("UPDATE users SET first_name=?, last_name=?, password=? WHERE id=?",
-                         (fn, ln, generate_password_hash(pw), ex['id']))
+            conn.execute("UPDATE users SET first_name=?, last_name=?, password=?, role=? WHERE id=?",
+                         (fn, ln, generate_password_hash(pw), role, ex['id']))
         else:
-            conn.execute("INSERT INTO users (first_name,last_name,phone,password,avatar_color) VALUES (?,?,?,?,?)",
-                         (fn, ln, ph, generate_password_hash(pw), pick_color(ph)))
+            conn.execute("INSERT INTO users (first_name,last_name,phone,password,avatar_color,role) VALUES (?,?,?,?,?,?)",
+                         (fn, ln, ph, generate_password_hash(pw), pick_color(ph), role))
         conn.commit(); conn.close()
         return jsonify(ok=True)
-    
-    rows = conn.execute("SELECT id,first_name,last_name,phone,is_online FROM users ORDER BY id DESC").fetchall()
+
+    rows = conn.execute("SELECT id,first_name,last_name,phone,is_online,role FROM users ORDER BY id DESC").fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
 
@@ -715,16 +724,40 @@ def admin_del_student(uid):
     conn.commit(); conn.close()
     return jsonify(ok=True)
 
-# -- بقیه بخش‌های ادمین --
+@app.route('/api/admin/teachers', methods=['GET', 'POST'])
+def admin_teachers():
+    if not is_admin(): return jsonify(ok=False), 403
+    conn = db()
+    if request.method == 'POST':
+        d = request.json or {}
+        fn = (d.get('first_name') or '').strip()
+        ln = (d.get('last_name') or '').strip()
+        ph = (d.get('phone') or '').strip()
+        pw = (d.get('password') or '').strip()
+        if not all([fn, ln, ph, pw]):
+            conn.close(); return jsonify(ok=False, msg='همه فیلدها الزامی است'), 400
+        ex = conn.execute("SELECT id FROM users WHERE phone=?", (ph,)).fetchone()
+        if ex:
+            conn.execute("UPDATE users SET first_name=?, last_name=?, password=?, role='teacher' WHERE id=?",
+                         (fn, ln, generate_password_hash(pw), ex['id']))
+        else:
+            conn.execute("INSERT INTO users (first_name,last_name,phone,password,avatar_color,role) VALUES (?,?,?,?,?,'teacher')",
+                         (fn, ln, ph, generate_password_hash(pw), pick_color(ph)))
+        conn.commit(); conn.close()
+        return jsonify(ok=True)
+    rows = conn.execute("SELECT id,first_name,last_name,phone,is_online,role FROM users WHERE role='teacher' ORDER BY id DESC").fetchall()
+    conn.close()
+    return jsonify([dict(r) for r in rows])
+
 @app.route('/api/admin/classes', methods=['POST'])
 def admin_add_class():
     if not is_admin(): return jsonify(ok=False), 403
     d = request.json or {}
     conn = db()
-    conn.execute("INSERT INTO classes (name,meet_link,description,teacher,schedule) VALUES (?,?,?,?,?)",
+    conn.execute("INSERT INTO classes (name,meet_link,description,teacher,schedule,teacher_id) VALUES (?,?,?,?,?,?)",
                  (d.get('name','').strip(), d.get('meet_link','').strip(),
                   d.get('description','').strip(), d.get('teacher','').strip(),
-                  d.get('schedule','').strip()))
+                  d.get('schedule','').strip(), int(d.get('teacher_id') or 0)))
     conn.commit(); conn.close()
     return jsonify(ok=True)
 
@@ -736,10 +769,10 @@ def admin_edit_class(cid):
         conn.execute("DELETE FROM classes WHERE id=?", (cid,))
     else:
         d = request.json or {}
-        conn.execute("""UPDATE classes SET name=?, meet_link=?, description=?, teacher=?, schedule=?
+        conn.execute("""UPDATE classes SET name=?, meet_link=?, description=?, teacher=?, schedule=?, teacher_id=?
                         WHERE id=?""",
                      (d.get('name',''), d.get('meet_link',''), d.get('description',''),
-                      d.get('teacher',''), d.get('schedule',''), cid))
+                      d.get('teacher',''), d.get('schedule',''), int(d.get('teacher_id') or 0), cid))
     conn.commit(); conn.close()
     return jsonify(ok=True)
 
@@ -767,7 +800,7 @@ def admin_users():
     if not is_admin(): return jsonify(ok=False), 403
     conn = db()
     rows = conn.execute("""SELECT id,first_name,last_name,phone,is_online,last_seen,
-                                  avatar_color,created_at FROM users ORDER BY id DESC""").fetchall()
+                                  avatar_color,created_at,role FROM users ORDER BY id DESC""").fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
 
@@ -904,7 +937,6 @@ def admin_exam_results(eid):
     conn.close()
     return jsonify([dict(r) for r in rows])
 
-# ═══════════ سرو فایل‌ها ═══════════
 @app.route('/uploads/<path:fn>')
 def route_uploads(fn):
     return send_from_directory(UPLOAD_DIR, fn)
@@ -958,7 +990,6 @@ def download_file(fid):
     return send_file(os.path.join(UPLOAD_DIR, f['filename']),
                      as_attachment=True, download_name=f['original_name'])
 
-# ═══════════ SocketIO ═══════════
 @socketio.on('connect')
 def on_connect():
     uid = session.get('user_id')
@@ -968,8 +999,7 @@ def on_connect():
     for g in conn.execute("SELECT id FROM groups WHERE is_public=1").fetchall():
         join_room(f"group_{g['id']}")
     conn.close()
-
-# ============================================================
+    # ============================================================
 #                       CSS & HTML & JS
 # ============================================================
 CSS = r"""
@@ -1128,6 +1158,7 @@ textarea.form-input{min-height:80px;resize:vertical}
 .status-badge{padding:3px 10px;border-radius:20px;font-size:11px;font-weight:600;background:var(--bg-tertiary);color:var(--text-secondary)}
 .status-badge.online{background:rgba(16,185,129,.15);color:var(--success)}
 .status-badge.support{background:rgba(245,179,53,.2);color:#9a5b00}
+.status-badge.teacher{background:rgba(99,102,241,.15);color:var(--accent)}
 .ads-banner-container{background:var(--bg-primary);border-bottom:1px solid var(--border);padding:10px 16px;position:relative;overflow:hidden}
 .ads-banner-inner{position:relative;border-radius:14px;overflow:hidden;cursor:pointer;transition:transform .2s}
 .ads-banner-inner:hover{transform:scale(1.005)}
@@ -1157,10 +1188,8 @@ textarea.form-input{min-height:80px;resize:vertical}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
 .toast{position:fixed;bottom:90px;left:50%;transform:translateX(-50%);background:var(--text-primary);color:var(--bg-primary);padding:12px 24px;border-radius:24px;font-size:13px;font-weight:500;z-index:200;animation:toastIn .3s ease-out}
 @keyframes toastIn{from{opacity:0;transform:translate(-50%,20px)}to{opacity:1;transform:translate(-50%,0)}}
-
 .mobile-close-btn { display: none; }
 .mobile-top-bar { display: none; }
-
 @media (max-width:768px){
   .app-container{grid-template-columns:1fr}
   .sidebar{display:none}
@@ -1174,27 +1203,8 @@ textarea.form-input{min-height:80px;resize:vertical}
   .ads-slide img{max-height:120px}
   .ads-grid{grid-template-columns:1fr 1fr;gap:8px}
   .ad-card img{height:100px}
-  
-  .mobile-close-btn { 
-    display: flex; 
-    align-items: center; 
-    justify-content: center; 
-    width: 36px; 
-    height: 36px; 
-    background: var(--bg-secondary); 
-    border-radius: 50%; 
-    font-size: 18px; 
-    font-weight: bold; 
-    color: var(--danger); 
-    cursor: pointer; 
-  }
-  
-  .mobile-top-bar {
-    display: block; 
-    padding: 10px; 
-    background: var(--bg-primary); 
-    border-bottom: 1px solid var(--border);
-  }
+  .mobile-close-btn { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; background: var(--bg-secondary); border-radius: 50%; font-size: 18px; font-weight: bold; color: var(--danger); cursor: pointer; }
+  .mobile-top-bar { display: block; padding: 10px; background: var(--bg-primary); border-bottom: 1px solid var(--border); }
 }
 .back-btn{display:none;width:36px;height:36px;align-items:center;justify-content:center;font-size:20px;border-radius:50%;cursor:pointer}
 .back-btn:hover{background:var(--bg-tertiary)}
@@ -1266,14 +1276,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </aside>
 <main class="main-area" id="mainArea">
 <div id="adsBanner" class="ads-banner-container hidden"></div>
-
-<!-- دکمه منو دقیقاً در صفحه اصلی قرار داره، نه داخل سایدبار -->
 <div class="mobile-top-bar">
     <button onclick="document.getElementById('sidebar').classList.add('mobile-show')" style="background: var(--accent); color: #fff; padding: 10px 20px; border-radius: 10px; font-size: 15px; font-weight: bold; width: 100%;">
         ☰ منوی گفتگوها
     </button>
 </div>
-
 <div class="empty-state" id="emptyState">
 <div class="icon">💬</div>
 <h3>به __SITE__ خوش آمدی</h3>
@@ -1331,6 +1338,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 <div class="sidebar-logo" style="margin-bottom:24px;padding:0 8px"><div class="logo-icon">📚</div><span>__SITE__</span></div>
 <div class="admin-nav-item active" onclick="adminTab('dashboard',this)"><span>📊</span> داشبورد</div>
 <div class="admin-nav-item" onclick="adminTab('students',this)"><span>👤</span> مدیریت دانش‌آموزان</div>
+<div class="admin-nav-item" onclick="adminTab('teachers',this)"><span>👨‍🏫</span> مدیریت اساتید</div>
 <div class="admin-nav-item" onclick="adminTab('classes',this)"><span>🎓</span> کلاس‌ها</div>
 <div class="admin-nav-item" onclick="adminTab('videos',this)"><span>🎬</span> ویدیوها</div>
 <div class="admin-nav-item" onclick="adminTab('exams',this)"><span>📝</span> آزمون‌ها</div>
@@ -1386,6 +1394,12 @@ function closeMobileSidebar() {
   if(window.innerWidth < 768) {
     document.getElementById('sidebar').classList.remove('mobile-show');
   }
+}
+function backToSidebar(){
+  closeMobileSidebar();
+  document.getElementById('chatView').classList.add('hidden');
+  document.getElementById('pageView').classList.add('hidden');
+  document.getElementById('emptyState').classList.remove('hidden');
 }
 
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -1535,10 +1549,11 @@ window.renderSidebar = () => {
     list.forEach(u=>{
       const active = currentChatWith === u.id && !currentGroupId ? 'active' : '';
       const preview = u.unread > 0 ? `<span class="unread-badge">${u.unread}</span>` : '';
+      const roleBadge = u.role === 'teacher' ? '<span class="status-badge teacher">استاد</span>' : '';
       html += `<div class="chat-item ${active}" onclick="openChat(${u.id})">
         ${avatarHTML(u.first_name+' '+u.last_name, u.avatar_color, '', u.is_online)}
         <div class="chat-info">
-          <div class="chat-name-row"><span class="chat-name">${esc(u.first_name)} ${esc(u.last_name)}</span></div>
+          <div class="chat-name-row"><span class="chat-name">${esc(u.first_name)} ${esc(u.last_name)}</span>${roleBadge}</div>
           <div class="chat-preview"><span>${u.is_online?'🟢 آنلاین':'⚪ آفلاین'}</span>${preview}</div>
         </div></div>`;
     });
@@ -1996,20 +2011,25 @@ function renderLeaderboard(list){
   if(!list.length) return '<p style="color:var(--text-muted)">هنوز کسی نیست</p>';
   return list.map((r,i)=>{
     const cls = i===0?'gold':i===1?'silver':i===2?'bronze':'';
-    const medal = i===0?'🥇':i===1?'🥈':i===2?'🥉':(i+1)+'.';
-    return `<div class="lb-row ${cls}">${avatarHTML(r.first_name+' '+r.last_name, r.avatar_color, 'small')}
-      <div style="flex:1"><div style="font-weight:600">${medal} ${esc(r.first_name)} ${esc(r.last_name)}</div></div>
-      <span style="font-weight:700">${r.score}/${r.total}</span></div>`;
+    const medal = i===0?'🥇':i===1?'🥈':i===2?'🥉':'#'+(i+1);
+    return `<div class="lb-row ${cls}">
+      <span style="font-size:20px">${medal}</span>
+      ${avatarHTML(r.first_name+' '+r.last_name, r.avatar_color, 'small')}
+      <div style="flex:1"><div style="font-weight:600">${esc(r.first_name)} ${esc(r.last_name)}</div></div>
+      <div style="font-weight:700">${r.score}/${r.total}</div>
+    </div>`;
   }).join('');
 }
-
-window.backToSidebar = () => {document.getElementById('sidebar').classList.add('mobile-show');};
-
 init();
 """
-
 # ═══════════ JS — ادمین ═══════════
 ADMIN_JS = r"""
+let studentsCache = [];
+let teachersCache = [];
+let usersCache = [];
+let groupsCache = [];
+let examsCache = [];
+
 function applyTheme(){
   const t = localStorage.getItem('theme') || 'light';
   document.documentElement.setAttribute('data-theme', t);
@@ -2022,489 +2042,187 @@ function toggleTheme(){
   applyTheme();
 }
 applyTheme();
-
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function toast(msg){const t=document.createElement('div');t.className='toast';t.textContent=msg;document.body.appendChild(t);setTimeout(()=>t.remove(),3000);}
-function fileIcon(name){
-  const ext = (name||'').split('.').pop().toLowerCase();
-  const map = {pdf:'📄',doc:'📝',docx:'📝',xls:'📊',xlsx:'📊',ppt:'📽️',pptx:'📽️',
-               zip:'📦',rar:'📦',txt:'📃',html:'🌐',htm:'🌐',
-               jpg:'🖼️',jpeg:'🖼️',png:'🖼️',gif:'🖼️',webp:'🖼️',svg:'🖼️',
-               mp3:'🎵',wav:'🎵',ogg:'🎵',m4a:'🎵',
-               mp4:'🎬',webm:'🎬',mov:'🎬',avi:'🎬'};
-  return map[ext] || '📎';
-}
 
 async function adminLogin(){
-  const r = await fetch('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:aUser.value.trim(),password:aPass.value.trim()})});
-  const d = await r.json();
-  if(d.ok) showPanel();
-  else aMsg.textContent = d.msg || 'خطا';
+  const m=document.getElementById('aMsg');
+  const body={username:aUser.value.trim(),password:aPass.value.trim()};
+  const r=await fetch('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const d=await r.json();
+  if(d.ok){
+    document.getElementById('adminLogin').classList.add('hidden');
+    document.getElementById('adminPanel').classList.remove('hidden');
+    adminTab('dashboard', document.querySelector('.admin-nav-item'));
+  } else {
+    m.textContent=d.msg||'خطا';
+  }
 }
+window.adminLogout=async()=>{await fetch('/api/admin/logout',{method:'POST'});location.reload();};
 
-async function adminLogout(){
-  await fetch('/api/admin/logout',{method:'POST'});
-  location.reload();
-}
-
-function showPanel(){
-  document.getElementById('adminLogin').classList.add('hidden');
-  document.getElementById('adminPanel').classList.remove('hidden');
-  loadTab('dashboard');
-}
-
-window.adminTab = (tab, el) => {
-  document.querySelectorAll('.admin-nav-item').forEach(i=>i.classList.remove('active'));
-  el.classList.add('active');
-  loadTab(tab);
-};
-
-function loadTab(tab){
-  const titles = {dashboard:'داشبورد',students:'مدیریت دانش‌آموزان',classes:'کلاس‌ها',videos:'ویدیوها',exams:'آزمون‌ها',ads:'تبلیغات',users:'کاربران',groups:'گروه‌ها',chats:'چت‌های خصوصی',group_chats:'چت گروهی',files:'فایل‌ها'};
-  document.getElementById('adminTitle').textContent = titles[tab];
-  document.getElementById('adminContent').innerHTML = '<p style="color:var(--text-muted)">بارگذاری...</p>';
-  if(tab === 'dashboard') renderDashboard();
-  else if(tab === 'students') renderStudents();
-  else if(tab === 'classes') renderClasses();
-  else if(tab === 'videos') renderVideos();
-  else if(tab === 'exams') renderExams();
-  else if(tab === 'ads') renderAds();
-  else if(tab === 'users') renderUsers();
-  else if(tab === 'groups') renderGroups();
-  else if(tab === 'chats') renderChats();
-  else if(tab === 'group_chats') renderGroupChats();
-  else if(tab === 'files') renderFiles();
-}
-
-async function renderDashboard(){
-  const [u,e,c,f,g,a] = await Promise.all([
-    fetch('/api/admin/users').then(r=>r.json()),
-    fetch('/api/admin/exams').then(r=>r.json()),
-    fetch('/api/admin/classes').then(r=>r.json()),
-    fetch('/api/admin/files').then(r=>r.json()),
-    fetch('/api/admin/groups').then(r=>r.json()),
-    fetch('/api/admin/ads').then(r=>r.json())
-  ]);
-  const online = u.filter(x=>x.is_online).length;
-  document.getElementById('adminContent').innerHTML = `
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px">
-      <div class="admin-card"><div style="font-size:32px">👥</div>
-        <div style="font-size:28px;font-weight:700">${u.length}</div>
-        <div style="color:var(--text-secondary);font-size:13px">کل کاربران</div>
-        <div style="color:var(--success);font-size:12px">🟢 ${online} آنلاین</div></div>
-      <div class="admin-card"><div style="font-size:32px">📝</div>
-        <div style="font-size:28px;font-weight:700">${e.length}</div>
-        <div style="color:var(--text-secondary);font-size:13px">آزمون‌ها</div></div>
-      <div class="admin-card"><div style="font-size:32px">🎓</div>
-        <div style="font-size:28px;font-weight:700">${c.length}</div>
-        <div style="color:var(--text-secondary);font-size:13px">کلاس‌ها</div></div>
-      <div class="admin-card"><div style="font-size:32px">👥</div>
-        <div style="font-size:28px;font-weight:700">${g.length}</div>
-        <div style="color:var(--text-secondary);font-size:13px">گروه‌ها</div></div>
-      <div class="admin-card"><div style="font-size:32px">📢</div>
-        <div style="font-size:28px;font-weight:700">${a.length}</div>
-        <div style="color:var(--text-secondary);font-size:13px">تبلیغات</div></div>
-      <div class="admin-card"><div style="font-size:32px">📁</div>
-        <div style="font-size:28px;font-weight:700">${f.length}</div>
-        <div style="color:var(--text-secondary);font-size:13px">فایل‌ها</div></div>
-    </div>`;
-}
-
-// ═══════════ دانش‌آموزان ═══════════
-async function renderStudents(){
-  const data = await fetch('/api/admin/students').then(r=>r.json());
-  document.getElementById('adminContent').innerHTML = `
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">➕ افزودن / ویرایش دانش‌آموز</h3>
-      <p style="color:var(--text-secondary);font-size:13px;margin-bottom:12px">
-        فقط دانش‌آموزانی که اینجا تعریف می‌کنید می‌توانند وارد سایت شوند.
-      </p>
+window.adminTab = async (tab, el) => {
+  document.querySelectorAll('.admin-nav-item').forEach(n=>n.classList.remove('active'));
+  if(el) el.classList.add('active');
+  const title=document.getElementById('adminTitle');
+  const content=document.getElementById('adminContent');
+  if(tab==='dashboard'){
+    title.textContent='داشبورد';
+    content.innerHTML=`<div class="admin-card"><h2>📊 خوش آمدید</h2><p style="color:var(--text-secondary);margin-top:8px">برای مدیریت از منوی سمت راست استفاده کنید.</p></div>`;
+  } else if(tab==='students'){
+    title.textContent='مدیریت دانش‌آموزان';
+    await loadStudents();
+    content.innerHTML=`<div class="admin-card"><h3>افزودن / ویرایش دانش‌آموز</h3>
       <input class="form-input" id="sFn" placeholder="نام">
       <input class="form-input" id="sLn" placeholder="نام خانوادگی">
-      <input class="form-input" id="sPh" placeholder="شماره موبایل (نام کاربری)">
-      <input class="form-input" id="sPw" type="text" placeholder="رمز عبور">
-      <button class="btn btn-primary" onclick="saveStudent()">ذخیره دانش‌آموز</button>
-    </div>
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">📋 لیست دانش‌آموزان (${data.length})</h3>
-      ${data.map(u=>`<div class="user-item">
-        <div class="avatar" style="background:#6366f1">${(u.first_name[0]||'')+(u.last_name[0]||'')}</div>
-        <div class="user-info">
-          <div class="user-name">${esc(u.first_name)} ${esc(u.last_name)}</div>
-          <div class="user-phone">📱 ${esc(u.phone)}</div>
-        </div>
-        <span class="status-badge ${u.is_online?'online':''}">${u.is_online?'آنلاین':'آفلاین'}</span>
-        <button class="btn btn-danger btn-sm" onclick="delStudent(${u.id})">حذف</button>
-      </div>`).join('')||'<p style="color:var(--text-muted)">دانش‌آموزی تعریف نشده</p>'}
-    </div>`;
-}
-window.saveStudent = async () => {
-  const fn = document.getElementById('sFn').value.trim();
-  const ln = document.getElementById('sLn').value.trim();
-  const ph = document.getElementById('sPh').value.trim();
-  const pw = document.getElementById('sPw').value.trim();
-  if(!fn || !ln || !ph || !pw) return toast('همه فیلدها الزامی است');
-  const r = await fetch('/api/admin/students', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({first_name: fn, last_name: ln, phone: ph, password: pw})
-  });
-  const d = await r.json();
-  if(d.ok){toast('✅ ذخیره شد'); renderStudents();}
-  else toast(d.msg || 'خطا');
-};
-window.delStudent = async (id) => {
-  if(!confirm('دانش‌آموز و تمام پیام‌هایش حذف شود؟')) return;
-  await fetch(`/api/admin/students/${id}`, {method: 'DELETE'});
-  toast('حذف شد');
-  renderStudents();
-};
-
-// ═══════════ تبلیغات ═══════════
-async function renderAds(){
-  const data = await fetch('/api/admin/ads').then(r=>r.json());
-  document.getElementById('adminContent').innerHTML = `
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">📢 آپلود تبلیغ جدید</h3>
-      <input class="form-input" id="adTitle" placeholder="عنوان تبلیغ (اختیاری)">
-      <textarea class="form-input" id="adDesc" placeholder="توضیحات (اختیاری)"></textarea>
-      <input class="form-input" id="adLink" placeholder="لینک (اختیاری)">
-      <input class="form-input" type="file" id="adImage" accept="image/*">
-      <button class="btn btn-primary" onclick="uploadAd()">⬆️ آپلود تبلیغ</button>
-      <p id="adUpStatus" style="margin-top:10px;color:var(--accent)"></p>
-    </div>
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">📋 تبلیغات (${data.length})</h3>
-      <div class="ads-grid">
-        ${data.map(a=>`
-          <div class="ad-card">
-            <img src="/ads/${esc(a.image_filename)}" alt="${esc(a.title)}">
-            <div class="ad-card-body">
-              <div class="ad-card-title">${esc(a.title||'بدون عنوان')}</div>
-              ${a.description?`<div class="ad-card-desc">${esc(a.description)}</div>`:''}
-              ${a.link?`<div class="ad-card-link" style="word-break:break-all">${esc(a.link)}</div>`:''}
-              <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-                <span class="status-badge ${a.is_active?'online':''}">${a.is_active?'فعال':'غیرفعال'}</span>
-                <button class="btn ${a.is_active?'btn-warning':'btn-success'} btn-sm" onclick="toggleAd(${a.id},${a.is_active?0:1})">${a.is_active?'غیرفعال':'فعال'}</button>
-                <button class="btn btn-danger btn-sm" onclick="delAd(${a.id})">حذف</button>
-              </div>
-            </div>
-          </div>`).join('')||'<p style="color:var(--text-muted)">تبلیغی نیست</p>'}
+      <input class="form-input" id="sPh" placeholder="شماره موبایل">
+      <input class="form-input" id="sPw" placeholder="رمز عبور">
+      <button class="btn btn-success" onclick="saveStudent()">💾 ذخیره</button>
       </div>
-    </div>`;
-}
-window.uploadAd = async () => {
-  const f = document.getElementById('adImage').files[0];
-  if(!f) return toast('عکس انتخاب کن');
-  const fd = new FormData();
-  fd.append('image', f);
-  fd.append('title', document.getElementById('adTitle').value.trim());
-  fd.append('description', document.getElementById('adDesc').value.trim());
-  fd.append('link', document.getElementById('adLink').value.trim());
-  document.getElementById('adUpStatus').textContent = '⏳ در حال آپلود...';
-  try {
-    const r = await fetch('/api/admin/ads', {method:'POST', body: fd});
-    const d = await r.json();
-    if(d.ok){toast('✅ تبلیغ اضافه شد');document.getElementById('adUpStatus').textContent = '';renderAds();}
-    else {toast(d.msg||'خطا');document.getElementById('adUpStatus').textContent = '';}
-  } catch(e) {
-    toast('خطای شبکه');document.getElementById('adUpStatus').textContent = '';
-  }
-};
-window.toggleAd = async (id, active) => {
-  await fetch(`/api/admin/ads/${id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({is_active:!!active})});
-  renderAds();
-};
-window.delAd = async (id) => {
-  if(!confirm('تبلیغ حذف شود؟')) return;
-  await fetch(`/api/admin/ads/${id}`,{method:'DELETE'});
-  toast('حذف شد');
-  renderAds();
-};
-
-// ═══════════ گروه‌ها ═══════════
-async function renderGroups(){
-  const data = await fetch('/api/admin/groups').then(r=>r.json());
-  document.getElementById('adminContent').innerHTML = `
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">➕ ایجاد گروه جدید</h3>
-      <input class="form-input" id="gName" placeholder="نام گروه">
-      <textarea class="form-input" id="gDesc" placeholder="توضیحات"></textarea>
-      <button class="btn btn-primary" onclick="createGroup()">ایجاد گروه</button>
-    </div>
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">📋 گروه‌ها (${data.length})</h3>
-      ${data.map(g=>`<div class="user-item">
-        <div class="avatar" style="background:linear-gradient(135deg,${g.is_support?'#f59e0b,#d97706':'#10b981,#059669'})">${g.is_support?'🛟':'👥'}</div>
-        <div class="user-info">
-          <div class="user-name">${esc(g.name)} ${g.is_support?'<span class="status-badge support">پشتیبانی</span>':''}</div>
-          <div class="user-phone">👥 ${g.member_count} عضو • 💬 ${g.msg_count} پیام</div>
-        </div>
-        ${g.is_support?'':`<button class="btn btn-danger btn-sm" onclick="delGroup(${g.id})">حذف</button>`}
-      </div>`).join('')||'<p style="color:var(--text-muted)">گروهی نیست</p>'}
-    </div>`;
-}
-window.createGroup = async () => {
-  const name = gName.value.trim();
-  if(!name) return toast('نام الزامی');
-  await fetch('/api/admin/groups',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,description:gDesc.value.trim()})});
-  toast('گروه ایجاد شد');
-  renderGroups();
-};
-window.delGroup = async (id) => {
-  if(!confirm('گروه و پیام‌هایش حذف شود؟')) return;
-  const r = await fetch(`/api/admin/groups/${id}`,{method:'DELETE'});
-  const d = await r.json();
-  if(d.ok){toast('حذف شد');renderGroups();}
-  else toast(d.msg||'خطا');
-};
-
-async function renderGroupChats(){
-  const data = await fetch('/api/admin/all_group_chats').then(r=>r.json());
-  if(!data.length){document.getElementById('adminContent').innerHTML = '<div class="admin-card"><p style="color:var(--text-muted)">گروهی نیست</p></div>';return;}
-  document.getElementById('adminContent').innerHTML = data.map(g=>`
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">${g.is_support?'🛟':'👥'} ${esc(g.name)} <span style="font-size:12px;color:var(--text-muted);font-weight:normal">(${g.messages.length} پیام)</span></h3>
-      <div style="max-height:400px;overflow-y:auto;background:var(--bg-secondary);padding:12px;border-radius:10px">
-        ${g.messages.map(m=>`<div style="margin-bottom:8px;padding:8px;background:var(--bg-primary);border-radius:8px">
-          <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">${esc(m.sender_name)} • ${esc(m.created_at)}</div>
-          ${m.type==='text'?`<div style="font-size:13px">${esc(m.content)}</div>`:
-            m.type==='audio'?`<audio controls src="${m.content}"></audio>`:
-            m.type==='video'?`<video controls src="${m.content}" style="max-width:100%;max-height:200px"></video>`:
-            m.type==='image'?`<img src="${m.content}" style="max-width:200px;border-radius:8px">`:
-            `<a href="${m.content}" target="_blank" style="color:var(--accent)">📎 ${esc(m.content.split('/').pop())}</a>`}</div>`).join('')||'<p style="color:var(--text-muted)">پیامی نیست</p>'}
+      <div class="admin-card" id="studentsList"></div>`;
+    renderStudents();
+  } else if(tab==='teachers'){
+    title.textContent='مدیریت اساتید';
+    await loadTeachers();
+    content.innerHTML=`<div class="admin-card"><h3>افزودن / ویرایش استاد</h3>
+      <input class="form-input" id="tFn" placeholder="نام">
+      <input class="form-input" id="tLn" placeholder="نام خانوادگی">
+      <input class="form-input" id="tPh" placeholder="شماره موبایل">
+      <input class="form-input" id="tPw" placeholder="رمز عبور">
+      <button class="btn btn-success" onclick="saveTeacher()">💾 ذخیره استاد</button>
       </div>
-    </div>`).join('');
-}
-
-// ═══════════ کلاس‌ها ═══════════
-async function renderClasses(){
-  const data = await fetch('/api/classes').then(r=>r.json());
-  document.getElementById('adminContent').innerHTML = `
-    <div class="admin-card"><h3 style="margin-bottom:12px">➕ کلاس جدید</h3>
+      <div class="admin-card" id="teachersList"></div>`;
+    renderTeachers();
+  } else if(tab==='classes'){
+    title.textContent='کلاس‌ها';
+    const c=await fetch('/api/classes').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card"><h3>افزودن کلاس</h3>
       <input class="form-input" id="cName" placeholder="نام کلاس">
-      <input class="form-input" id="cTeacher" placeholder="مدرس">
+      <input class="form-input" id="cTeacher" placeholder="نام استاد">
+      <input class="form-input" id="cLink" placeholder="لینک جلسه">
       <input class="form-input" id="cSchedule" placeholder="زمان">
-      <input class="form-input" id="cMeet" placeholder="لینک Meet">
       <textarea class="form-input" id="cDesc" placeholder="توضیحات"></textarea>
-      <button class="btn btn-primary" onclick="addClass()">افزودن</button></div>
-    <div class="admin-card"><h3 style="margin-bottom:12px">📋 کلاس‌ها (${data.length})</h3>
-      <div>${data.map(c=>`<div class="user-item">
-        <div class="avatar" style="background:linear-gradient(135deg,#6366f1,#8b5cf6)">🎓</div>
-        <div class="user-info"><div class="user-name">${esc(c.name)}</div>
-        <div class="user-phone">${c.teacher?'👨‍🏫 '+esc(c.teacher):''} ${c.schedule?'• 🕐 '+esc(c.schedule):''}</div></div>
-        <button class="btn btn-danger btn-sm" onclick="delClass(${c.id})">حذف</button></div>`).join('')||'<p style="color:var(--text-muted)">کلاسی نیست</p>'}</div></div>`;
-}
-window.addClass = async () => {
-  const name = cName.value.trim();
-  if(!name) return toast('نام الزامی');
-  await fetch('/api/admin/classes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,teacher:cTeacher.value.trim(),schedule:cSchedule.value.trim(),meet_link:cMeet.value.trim(),description:cDesc.value.trim()})});
-  toast('اضافه شد');
-  renderClasses();
-};
-window.delClass = async (id) => {if(!confirm('حذف؟'))return;await fetch(`/api/admin/classes/${id}`,{method:'DELETE'});renderClasses();};
-
-// ═══════════ ویدیوها ═══════════
-async function renderVideos(){
-  const data = await fetch('/api/videos').then(r=>r.json());
-  document.getElementById('adminContent').innerHTML = `
-    <div class="admin-card"><h3 style="margin-bottom:12px">➕ ویدیو</h3>
+      <button class="btn btn-success" onclick="addClass()">➕ افزودن</button>
+      </div>
+      <div class="admin-card">${c.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(x.name)}</div><div class="user-phone">${esc(x.teacher||'')}</div></div><button class="btn btn-danger btn-sm" onclick="delClass(${x.id})">حذف</button></div>`).join('')||'<p>کلاسی نیست</p>'}</div>`;
+  } else if(tab==='videos'){
+    title.textContent='ویدیوها';
+    const v=await fetch('/api/videos').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card"><h3>افزودن ویدیو</h3>
       <input class="form-input" id="vTitle" placeholder="عنوان">
       <input class="form-input" id="vUrl" placeholder="لینک">
       <textarea class="form-input" id="vDesc" placeholder="توضیحات"></textarea>
-      <button class="btn btn-primary" onclick="addVideo()">افزودن</button></div>
-    <div class="admin-card"><h3 style="margin-bottom:12px">📋 ویدیوها (${data.length})</h3>
-      ${data.map(v=>`<div class="user-item">
-        <div class="avatar" style="background:linear-gradient(135deg,#ec4899,#f43f5e)">🎬</div>
-        <div class="user-info"><div class="user-name">${esc(v.title)}</div>
-        <div class="user-phone" style="word-break:break-all">${esc(v.url)}</div></div>
-        <button class="btn btn-danger btn-sm" onclick="delVideo(${v.id})">حذف</button></div>`).join('')||'<p style="color:var(--text-muted)">ویدیویی نیست</p>'}</div>`;
-}
-window.addVideo = async () => {
-  const title = vTitle.value.trim(), url = vUrl.value.trim();
-  if(!title||!url) return toast('عنوان و لینک الزامی');
-  await fetch('/api/admin/videos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,url,description:vDesc.value.trim()})});
-  toast('اضافه شد');
-  renderVideos();
-};
-window.delVideo = async (id) => {if(!confirm('حذف؟'))return;await fetch(`/api/admin/videos/${id}`,{method:'DELETE'});renderVideos();};
-
-// ═══════════ آزمون‌ها ═══════════
-async function renderExams(){
-  const data = await fetch('/api/admin/exams').then(r=>r.json());
-  document.getElementById('adminContent').innerHTML = `
-    <div class="admin-card"><h3 style="margin-bottom:12px">➕ آزمون جدید</h3>
+      <button class="btn btn-success" onclick="addVideo()">➕ افزودن</button>
+      </div>
+      <div class="admin-card">${v.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(x.title)}</div><div class="user-phone">${esc(x.url)}</div></div><button class="btn btn-danger btn-sm" onclick="delVideo(${x.id})">حذف</button></div>`).join('')||'<p>ویدیویی نیست</p>'}</div>`;
+  } else if(tab==='exams'){
+    title.textContent='آزمون‌ها';
+    const e=await fetch('/api/admin/exams').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card"><h3>افزودن آزمون</h3>
       <input class="form-input" id="eTitle" placeholder="عنوان">
-      <input class="form-input" id="eDuration" type="number" value="10" placeholder="مدت (دقیقه)">
+      <input class="form-input" id="eDur" placeholder="مدت (دقیقه)" value="10">
       <textarea class="form-input" id="eDesc" placeholder="توضیحات"></textarea>
-      <button class="btn btn-primary" onclick="createExam()">ایجاد</button></div>
-    <div id="examList">${data.map(e=>`
-      <div class="admin-card">
-        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
-          <div><h3>📝 ${esc(e.title)} <span class="status-badge ${e.is_active?'online':''}">${e.is_active?'فعال':'غیرفعال'}</span></h3>
-          <p style="color:var(--text-secondary);font-size:13px;margin-top:6px">⏱️ ${e.duration_minutes} دقیقه • ❓ ${e.q_count} سوال • 👥 ${e.a_count} شرکت‌کننده</p></div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="btn btn-primary btn-sm" onclick="openEditor(${e.id})">سوالات</button>
-            <button class="btn ${e.is_active?'btn-warning':'btn-success'} btn-sm" onclick="toggleExam(${e.id},${e.is_active?0:1})">${e.is_active?'غیرفعال':'فعال'}</button>
-            <button class="btn btn-success btn-sm" onclick="showResults(${e.id})">نتایج</button>
-            <button class="btn btn-danger btn-sm" onclick="delExam(${e.id})">حذف</button></div></div>
-        <div id="results-${e.id}" style="margin-top:12px"></div></div>
-      <div id="editor-${e.id}" style="display:none" class="admin-card">
-        <h3 style="margin-bottom:12px">✏️ سوالات</h3>
-        <input class="form-input" id="qText-${e.id}" placeholder="متن سوال">
-        <input class="form-input" id="qA-${e.id}" placeholder="گزینه A">
-        <input class="form-input" id="qB-${e.id}" placeholder="گزینه B">
-        <input class="form-input" id="qC-${e.id}" placeholder="گزینه C">
-        <input class="form-input" id="qD-${e.id}" placeholder="گزینه D">
-        <select class="form-input" id="qCorrect-${e.id}"><option value="A">پاسخ A</option><option value="B">پاسخ B</option><option value="C">پاسخ C</option><option value="D">پاسخ D</option></select>
-        <button class="btn btn-success" onclick="addQuestion(${e.id})">افزودن سوال</button>
-        <div id="qList-${e.id}" style="margin-top:12px"></div></div>
-    `).join('')||'<p style="color:var(--text-muted)">آزمونی نیست</p>'}</div>`;
-}
-window.createExam = async () => {
-  const title = eTitle.value.trim(), dur = parseInt(eDuration.value)||10;
-  if(!title) return toast('عنوان الزامی');
-  await fetch('/api/admin/exams',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title,duration_minutes:dur,description:eDesc.value.trim()})});
-  toast('ایجاد شد');
-  renderExams();
-};
-window.toggleExam = async (id, active) => {
-  await fetch(`/api/admin/exams/${id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({is_active:!!active})});
-  renderExams();
-};
-window.delExam = async (id) => {if(!confirm('حذف آزمون؟'))return;await fetch(`/api/admin/exams/${id}`,{method:'DELETE'});renderExams();};
-window.openEditor = async (eid) => {
-  const box = document.getElementById(`editor-${eid}`);
-  if(box.style.display === 'block'){box.style.display = 'none';return;}
-  document.querySelectorAll('[id^="editor-"]').forEach(el=>el.style.display = 'none');
-  box.style.display = 'block';
-  await loadQuestions(eid);
-};
-async function loadQuestions(eid){
-  const data = await fetch(`/api/admin/exams/${eid}/questions`).then(r=>r.json());
-  document.getElementById(`qList-${eid}`).innerHTML = data.map((q,i)=>`
-    <div class="user-item"><div style="flex:1">
-      <div style="font-weight:600;margin-bottom:4px">${i+1}. ${esc(q.text)}</div>
-      <div style="font-size:12px;color:var(--text-secondary)">A) ${esc(q.option_a)} • B) ${esc(q.option_b)} • C) ${esc(q.option_c)} • D) ${esc(q.option_d)}</div>
-      <span class="status-badge online" style="margin-top:4px">✓ ${q.correct}</span></div>
-      <button class="btn btn-danger btn-sm" onclick="delQuestion(${q.id},${eid})">حذف</button></div>`).join('')||'<p style="color:var(--text-muted)">سوالی نیست</p>';
-}
-window.addQuestion = async (eid) => {
-  const text = document.getElementById(`qText-${eid}`).value.trim();
-  if(!text) return toast('متن الزامی');
-  await fetch(`/api/admin/exams/${eid}/questions`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-    text,
-    option_a: document.getElementById(`qA-${eid}`).value.trim(),
-    option_b: document.getElementById(`qB-${eid}`).value.trim(),
-    option_c: document.getElementById(`qC-${eid}`).value.trim(),
-    option_d: document.getElementById(`qD-${eid}`).value.trim(),
-    correct: document.getElementById(`qCorrect-${eid}`).value
-  })});
-  toast('اضافه شد');
-  ['qText','qA','qB','qC','qD'].forEach(id=>document.getElementById(`${id}-${eid}`).value = '');
-  await loadQuestions(eid);
-  renderExams();
-};
-window.delQuestion = async (qid, eid) => {if(!confirm('حذف؟'))return;await fetch(`/api/admin/questions/${qid}`,{method:'DELETE'});await loadQuestions(eid);};
-window.showResults = async (eid) => {
-  const box = document.getElementById(`results-${eid}`);
-  if(box.innerHTML){box.innerHTML = '';return;}
-  const data = await fetch(`/api/admin/exams/${eid}/results`).then(r=>r.json());
-  if(!data.length){box.innerHTML = '<p style="color:var(--text-muted)">هنوز کسی نیست</p>';return;}
-  box.innerHTML = '<h4 style="margin-bottom:10px">🏆 نتایج</h4>' + data.map((r,i)=>{
-    const cls = i===0?'gold':i===1?'silver':i===2?'bronze':'';
-    const medal = i===0?'🥇':i===1?'🥈':i===2?'🥉':(i+1)+'.';
-    return `<div class="lb-row ${cls}"><div style="flex:1"><b>${medal} ${esc(r.first_name)} ${esc(r.last_name)}</b>
-      <div style="font-size:11px;color:var(--text-muted)">${esc(r.phone)}</div></div>
-      <span style="font-weight:700">${r.score}/${r.total}</span></div>`;
-  }).join('');
-};
-
-// ═══════════ کاربران ═══════════
-async function renderUsers(){
-  const data = await fetch('/api/admin/users').then(r=>r.json());
-  document.getElementById('adminContent').innerHTML = `<div class="admin-card">
-    <h3 style="margin-bottom:12px">👥 کاربران (${data.length})</h3>
-    ${data.map(u=>`<div class="user-item">
-      <div class="avatar" style="background:${u.avatar_color}">${(u.first_name[0]||'')+(u.last_name[0]||'')}</div>
-      <div class="user-info"><div class="user-name">${esc(u.first_name)} ${esc(u.last_name)}</div>
-      <div class="user-phone">📱 ${esc(u.phone)}</div></div>
-      <span class="status-badge ${u.is_online?'online':''}">${u.is_online?'آنلاین':'آفلاین'}</span></div>`).join('')||'<p style="color:var(--text-muted)">کاربری نیست</p>'}</div>`;
-}
-
-// ═══════════ چت‌ها ═══════════
-async function renderChats(){
-  const data = await fetch('/api/admin/all_chats').then(r=>r.json());
-  if(!data.length){document.getElementById('adminContent').innerHTML = '<div class="admin-card"><p style="color:var(--text-muted)">هنوز چتی نیست</p></div>';return;}
-  document.getElementById('adminContent').innerHTML = data.map(chat=>{
-    const first = chat.messages[0];
-    return `<div class="admin-card">
-      <h3 style="margin-bottom:12px">💬 ${esc(first.sender_name)} ↔ ${esc(first.receiver_name)} <span style="font-size:12px;color:var(--text-muted);font-weight:normal">(${chat.messages.length})</span></h3>
-      <div style="max-height:400px;overflow-y:auto;background:var(--bg-secondary);padding:12px;border-radius:10px">
-        ${chat.messages.map(m=>`<div style="margin-bottom:8px;padding:8px;background:var(--bg-primary);border-radius:8px">
-          <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">${esc(m.sender_name)}</div>
-          ${m.type==='text'?`<div style="font-size:13px">${esc(m.content)}</div>`:
-            m.type==='audio'?`<audio controls src="${m.content}"></audio>`:
-            m.type==='video'?`<video controls src="${m.content}" style="max-width:100%;max-height:200px"></video>`:
-            m.type==='image'?`<img src="${m.content}" style="max-width:200px;border-radius:8px">`:
-            `<a href="${m.content}" target="_blank" style="color:var(--accent)">📎 ${esc(m.content.split('/').pop())}</a>`}</div>`).join('')}
-      </div></div>`;
-  }).join('');
-}
-
-// ═══════════ فایل‌ها ═══════════
-async function renderFiles(){
-  const data = await fetch('/api/admin/files').then(r=>r.json());
-  document.getElementById('adminContent').innerHTML = `
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">📤 آپلود فایل جدید</h3>
-      <p style="color:var(--text-secondary);font-size:13px;margin-bottom:12px">
-        PDF، Word، PowerPoint، Excel، ZIP، HTML، عکس، ویدیو و...
-      </p>
-      <input class="form-input" id="fTitle" placeholder="عنوان فایل (اختیاری)">
+      <button class="btn btn-success" onclick="addExam()">➕ افزودن</button>
+      </div>
+      <div class="admin-card">${e.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(x.title)}</div><div class="user-phone">${x.q_count} سوال</div></div><button class="btn btn-danger btn-sm" onclick="delExam(${x.id})">حذف</button></div>`).join('')||'<p>آزمونی نیست</p>'}</div>`;
+  } else if(tab==='ads'){
+    title.textContent='تبلیغات';
+    const a=await fetch('/api/admin/ads').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card"><h3>افزودن تبلیغ</h3>
+      <input class="form-input" id="adTitle" placeholder="عنوان">
+      <input class="form-input" id="adDesc" placeholder="توضیحات">
+      <input class="form-input" id="adLink" placeholder="لینک">
+      <input class="form-input" type="file" id="adImg" accept="image/*">
+      <button class="btn btn-success" onclick="addAd()">➕ افزودن</button>
+      </div>
+      <div class="admin-card">${a.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(x.title||'')}</div></div><button class="btn btn-danger btn-sm" onclick="delAd(${x.id})">حذف</button></div>`).join('')||'<p>تبلیغی نیست</p>'}</div>`;
+  } else if(tab==='users'){
+    title.textContent='کاربران';
+    const u=await fetch('/api/admin/users').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card">${u.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(x.first_name)} ${esc(x.last_name)} ${x.role==='teacher'?'<span class="status-badge teacher">استاد</span>':''}</div><div class="user-phone">${esc(x.phone)}</div></div></div>`).join('')||'<p>کاربری نیست</p>'}</div>`;
+  } else if(tab==='groups'){
+    title.textContent='گروه‌ها';
+    const g=await fetch('/api/admin/groups').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card"><h3>افزودن گروه</h3>
+      <input class="form-input" id="gName" placeholder="نام گروه">
+      <textarea class="form-input" id="gDesc" placeholder="توضیحات"></textarea>
+      <button class="btn btn-success" onclick="addGroup()">➕ افزودن</button>
+      </div>
+      <div class="admin-card">${g.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(x.name)}</div><div class="user-phone">${x.member_count} عضو</div></div><button class="btn btn-danger btn-sm" onclick="delGroup(${x.id})">حذف</button></div>`).join('')||'<p>گروهی نیست</p>'}</div>`;
+  } else if(tab==='chats'){
+    title.textContent='چت‌های خصوصی';
+    const c=await fetch('/api/admin/all_chats').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card">${c.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${x.a} ↔ ${x.b}</div><div class="user-phone">${x.messages.length} پیام</div></div></div>`).join('')||'<p>چتی نیست</p>'}</div>`;
+  } else if(tab==='group_chats'){
+    title.textContent='چت گروهی';
+    const c=await fetch('/api/admin/all_group_chats').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card">${c.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(x.name)}</div><div class="user-phone">${x.messages.length} پیام</div></div></div>`).join('')||'<p>چتی نیست</p>'}</div>`;
+  } else if(tab==='files'){
+    title.textContent='فایل‌ها';
+    const f=await fetch('/api/admin/files').then(r=>r.json());
+    content.innerHTML=`<div class="admin-card"><h3>آپلود فایل</h3>
+      <input class="form-input" id="fTitle" placeholder="عنوان">
       <input class="form-input" type="file" id="fFile">
-      <button class="btn btn-primary" onclick="uploadFile()">⬆️ آپلود</button>
-      <p id="upStatus" style="margin-top:10px;color:var(--accent)"></p>
-    </div>
-    <div class="admin-card">
-      <h3 style="margin-bottom:12px">📁 فایل‌ها (${data.length})</h3>
-      <div class="files-grid">${data.map(f=>`
-        <div class="file-card">
-          <div class="file-icon">${fileIcon(f.original_name)}</div>
-          <div class="file-title">${esc(f.title)}</div>
-          <div class="file-meta">${f.file_type.toUpperCase()} • ${(f.size/1024).toFixed(0)} KB</div>
-          <div style="display:flex;gap:4px;margin-top:8px;justify-content:center">
-            <a href="/api/file/${f.id}/download" class="btn btn-primary btn-sm" style="text-decoration:none">⬇️</a>
-            ${f.site_folder?`<a href="/view/${f.id}" target="_blank" class="btn btn-success btn-sm" style="text-decoration:none">🌐</a>`:''}
-            <button class="btn btn-danger btn-sm" onclick="delFile(${f.id})">🗑️</button>
-          </div>
-        </div>`).join('')||'<p style="color:var(--text-muted)">فایلی نیست</p>'}</div>
-    </div>`;
-}
-window.uploadFile = async () => {
-  const f = document.getElementById('fFile').files[0];
-  if(!f) return toast('فایل انتخاب کن');
-  const title = document.getElementById('fTitle').value.trim();
-  const fd = new FormData();
-  fd.append('file', f);
-  fd.append('title', title);
-  document.getElementById('upStatus').textContent = '⏳ در حال آپلود...';
-  try {
-    const r = await fetch('/api/upload', {method:'POST', body: fd});
-    const d = await r.json();
-    if(d.ok){toast('✅ آپلود شد');document.getElementById('upStatus').textContent = '';renderFiles();}
-    else {toast(d.msg||'خطا');document.getElementById('upStatus').textContent = '';}
-  } catch(e) {
-    toast('خطای شبکه');document.getElementById('upStatus').textContent = '';
+      <button class="btn btn-success" onclick="uploadFile()">⬆️ آپلود</button>
+      </div>
+      <div class="admin-card">${f.map(x=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(x.title)}</div><div class="user-phone">${x.file_type.toUpperCase()}</div></div><button class="btn btn-danger btn-sm" onclick="delFile(${x.id})">حذف</button></div>`).join('')||'<p>فایلی نیست</p>'}</div>`;
   }
 };
-window.delFile = async (fid) => {
-  if(!confirm('فایل حذف شود؟')) return;
-  await fetch(`/api/file/${fid}/delete`, {method:'POST'});
-  toast('حذف شد');
-  renderFiles();
-};
 
-fetch('/api/admin/check').then(r=>r.json()).then(d=>{if(d.ok) showPanel();});
+async function loadStudents(){
+  studentsCache = await fetch('/api/admin/students').then(r=>r.json());
+}
+function renderStudents(){
+  const box=document.getElementById('studentsList');
+  if(!box) return;
+  box.innerHTML = '<h3>لیست دانش‌آموزان</h3>' + (studentsCache.length ? studentsCache.map(s=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(s.first_name)} ${esc(s.last_name)}</div><div class="user-phone">${esc(s.phone)}</div></div><button class="btn btn-danger btn-sm" onclick="delStudent(${s.id})">حذف</button></div>`).join('') : '<p>دانش‌آموزی نیست</p>');
+}
+async function saveStudent(){
+  const body={first_name:sFn.value.trim(),last_name:sLn.value.trim(),phone:sPh.value.trim(),password:sPw.value.trim()};
+  if(!body.first_name||!body.last_name||!body.phone||!body.password) return toast('همه فیلدها را پر کنید');
+  await fetch('/api/admin/students',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  sFn.value=sLn.value=sPh.value=sPw.value='';
+  await loadStudents(); renderStudents(); toast('ذخیره شد');
+}
+async function delStudent(id){ if(!confirm('حذف؟')) return; await fetch('/api/admin/students/'+id,{method:'DELETE'}); await loadStudents(); renderStudents(); }
+
+async function loadTeachers(){
+  teachersCache = await fetch('/api/admin/teachers').then(r=>r.json());
+}
+function renderTeachers(){
+  const box=document.getElementById('teachersList');
+  if(!box) return;
+  box.innerHTML = '<h3>لیست اساتید</h3>' + (teachersCache.length ? teachersCache.map(t=>`<div class="user-item"><div class="user-info"><div class="user-name">${esc(t.first_name)} ${esc(t.last_name)}</div><div class="user-phone">${esc(t.phone)}</div></div><button class="btn btn-danger btn-sm" onclick="delTeacher(${t.id})">حذف</button></div>`).join('') : '<p>استادی نیست</p>');
+}
+async function saveTeacher(){
+  const body={first_name:tFn.value.trim(),last_name:tLn.value.trim(),phone:tPh.value.trim(),password:tPw.value.trim()};
+  if(!body.first_name||!body.last_name||!body.phone||!body.password) return toast('همه فیلدها را پر کنید');
+  await fetch('/api/admin/teachers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  tFn.value=tLn.value=tPh.value=tPw.value='';
+  await loadTeachers(); renderTeachers(); toast('استاد ذخیره شد');
+}
+async function delTeacher(id){ if(!confirm('حذف استاد؟')) return; await fetch('/api/admin/students/'+id,{method:'DELETE'}); await loadTeachers(); renderTeachers(); }
+
+async function addClass(){ const b={name:cName.value.trim(),teacher:cTeacher.value.trim(),meet_link:cLink.value.trim(),schedule:cSchedule.value.trim(),description:cDesc.value.trim()}; if(!b.name) return toast('نام الزامی'); await fetch('/api/admin/classes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}); adminTab('classes'); }
+async function delClass(id){ if(!confirm('حذف؟')) return; await fetch('/api/admin/classes/'+id,{method:'DELETE'}); adminTab('classes'); }
+async function addVideo(){ const b={title:vTitle.value.trim(),url:vUrl.value.trim(),description:vDesc.value.trim()}; if(!b.title) return toast('عنوان الزامی'); await fetch('/api/admin/videos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}); adminTab('videos'); }
+async function delVideo(id){ await fetch('/api/admin/videos/'+id,{method:'DELETE'}); adminTab('videos'); }
+async function addExam(){ const b={title:eTitle.value.trim(),duration_minutes:eDur.value.trim(),description:eDesc.value.trim()}; if(!b.title) return toast('عنوان الزامی'); await fetch('/api/admin/exams',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}); adminTab('exams'); }
+async function delExam(id){ if(!confirm('حذف؟')) return; await fetch('/api/admin/exams/'+id,{method:'DELETE'}); adminTab('exams'); }
+async function addAd(){
+  const fd=new FormData();
+  fd.append('title',adTitle.value.trim()); fd.append('description',adDesc.value.trim()); fd.append('link',adLink.value.trim());
+  if(adImg.files[0]) fd.append('image',adImg.files[0]);
+  await fetch('/api/admin/ads',{method:'POST',body:fd}); adminTab('ads');
+}
+async function delAd(id){ if(!confirm('حذف؟')) return; await fetch('/api/admin/ads/'+id,{method:'DELETE'}); adminTab('ads'); }
+async function addGroup(){ const b={name:gName.value.trim(),description:gDesc.value.trim()}; if(!b.name) return toast('نام الزامی'); await fetch('/api/admin/groups',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}); adminTab('groups'); }
+async function delGroup(id){ if(!confirm('حذف؟')) return; await fetch('/api/admin/groups/'+id,{method:'DELETE'}); adminTab('groups'); }
+async function uploadFile(){
+  const fd=new FormData();
+  fd.append('title',fTitle.value.trim()); if(fFile.files[0]) fd.append('file',fFile.files[0]);
+  await fetch('/api/upload',{method:'POST',body:fd}); adminTab('files');
+}
+async function delFile(id){ if(!confirm('حذف؟')) return; await fetch('/api/file/'+id+'/delete',{method:'POST'}); adminTab('files'); }
 """
 
 # ═══════════ Routes ═══════════
@@ -2524,10 +2242,5 @@ def route_admin():
 
 # ═══════════ اجرا ═══════════
 if __name__ == '__main__':
-    print("=" * 50)
-    print("  کلام برتری‌ها v7.0 آماده است")
-    print("=" * 50)
-    print("  http://localhost:5000/login")
-    print("  http://localhost:5000/admin  (admin/1234)")
-    print("=" * 50)
-    socketio.run(app, host='0.0.0.0', port=8080, debug=False)
+    port = int(os.environ.get('PORT', 8080))
+    socketio.run(app, host='0.0.0.0', port=port, debug=False)
